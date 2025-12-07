@@ -27,8 +27,120 @@ static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
 
+
+// Parse and verify CLI arguments
+// Parse arguments into a structure to store connection settings (IP/domain, port, quiet flag)
+// Handle --help flag to display usage and exit
+// Resolve DNS (if domain specified)
+// Validate that --ip and --domain are not both specified
+// Use gethostbyname() to resolve domain names to IPv4 addresses
+// Pick the first IP address from the result
+
+// Helper function to print "--help" message
+void print_help(void){
+    printf(
+        "usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]\n"
+        "\n"
+        "mycord client\n"
+        "\n"
+        "options:\n"
+        "  --help                show this help message and exit\n"
+        "  --port PORT           port to connect to (default: 8080)\n"
+        "  --ip IP               IP to connect to (default: \"127.0.0.1\")\n"
+        "  --domain DOMAIN       Domain name to connect to (if domain is specified, IP must not be)\n"
+        "  --quiet               do not perform alerts or mention highlighting\n"
+        "\n"
+        "examples:\n"
+        "  ./client --help (prints the above message)\n"
+        "  ./client --port 1738 (connects to a mycord server at 127.0.0.1:1738)\n"
+        "  ./client --domain example.com (connects to a mycord server at example.com:8080)\n"
+    );
+}
+
+// Parse and verify command line arguments, returns 0 on success, -1 on failure
 int process_args(int argc, char *argv[]) {
-    return -1;
+    // Set default values for server
+    settings.server.sin_family = AF_INET; //ipv4 connection
+    settings.server.sin_port = htons(8080); // default port 8080
+    inet_pton(AF_INET, "127.0.0.1", &settings.server.sin_addr); // default IP
+    // Toggles
+    int ip_on = 0;
+    int domain_on = 0;
+
+    // Loop through arguments
+    for(int i = 1; i < argc; i++) {
+        if(strcmp(argv[i], "--help") == 0){ // Check for --help flag
+            // Print help message and return 0 for success
+            print_help(); 
+            return 0;
+        } else if (strcmp(argv[i], "--port") == 0) { // Check for --port flag
+            // Check for next argument
+            if(i+1 >= argc){
+                fprintf(stderr, "Error: --port requires an argument\n");
+                return -1;
+            }
+            // Declare port variable here
+            int port = atoi(argv[++i]);
+            // Check for valid port number
+            if (port <= 0 || port > 65535) {
+                // If out of range (1, 65535), print error and return -1 for failure
+                fprintf(stderr, "Error: Invalid port number: %s\n", argv[i]);
+                return -1;
+            }
+            // Set port in settings structure
+            settings.server.sin_port = htons(port);
+        } else if (strcmp(argv[i], "--ip") == 0) { // Check for --ip flag
+            // Check for next argument
+            if(i+1 >= argc){
+                fprintf(stderr, "Error: --ip requires an argument\n");
+                return -1;
+            }
+            // If domain was already specified, print error and return -1 for failure
+            if(domain_on) {
+                fprintf(stderr, "Error: Cannot specify both --ip and --domain\n");
+                return -1;
+            }
+
+            // Call inet_pton to convert IP address string to binary form and check for validity
+            if(inet_pton(AF_INET, argv[++i], &settings.server.sin_addr) != 1) {
+                // If invalid IP address, print error and return -1 for failure
+                fprintf(stderr, "Error: Invalid IP address - %s\n", argv[i]);
+                return -1;
+            }
+            // Set ip toggle on, because --ip was specified
+            ip_on = 1;
+        } else if (strcmp(argv[i], "--domain") == 0) { // Check for --domain flag 
+            // Check for next argument
+            if(i+1 >= argc){
+                fprintf(stderr, "Error: --domain requires an argument\n");
+                return -1;
+            }
+            // If IP was already specified, print error and return -1 for failure
+            if(ip_on) {
+                fprintf(stderr, "Error: Cannot specify both --ip and --domain\n");
+                return -1;
+            }
+            // Resolve ip address using gethostbyname
+            struct hostent *he = gethostbyname(argv[++i]);
+            // Check if gethostbyname failed
+            if(he == NULL) {
+                fprintf(stderr, "Error: Failed to resolve domain name - %s\n", argv[i]);
+                return -1;
+            }
+            // Copy the first resolved IP address into settings struct
+            memcpy(&settings.server.sin_addr, he->h_addr_list[0], he->h_length);
+            // Set domain toggle on, because --domain was specified
+            domain_on = 1;
+        } else if (strcmp(argv[i], "--quiet") == 0) { // Check for --quiet flag
+            settings.quiet = true;
+        } else { // Unknown argument
+            fprintf(stderr, "Error: Unknown argument - %s\n", argv[i]);
+            return -1;
+        }
+    }
+
+    // All arguments processed successfully
+    return 0;
 }
 
 int get_username() {
@@ -51,6 +163,7 @@ void* receive_messages_thread(void* arg) {
             // for system types, print the message in gray with username SYSTEM
             // for disconnect types, print the reason in red with username DISCONNECT and exit
             // for anything else, print an error
+    return NULL;
 }
 
 int main(int argc, char *argv[]) {
