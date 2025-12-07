@@ -27,15 +27,6 @@ static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
 
-
-// Parse and verify CLI arguments
-// Parse arguments into a structure to store connection settings (IP/domain, port, quiet flag)
-// Handle --help flag to display usage and exit
-// Resolve DNS (if domain specified)
-// Validate that --ip and --domain are not both specified
-// Use gethostbyname() to resolve domain names to IPv4 addresses
-// Pick the first IP address from the result
-
 // Helper function to print "--help" message
 void print_help(void){
     printf(
@@ -143,8 +134,48 @@ int process_args(int argc, char *argv[]) {
     return 0;
 }
 
+// Get username from whoami command, returns 0 on success, -1 on failure 
 int get_username() {
-    return -1;
+    // Declare buffer
+    char buffer[64] = {0};
+    // Declare pointer to whoami command
+    FILE *fp = popen("whoami", "r");
+    // Check if popen failed
+    if(!fp) {
+        fprintf(stderr, "Error: Failed to run whoami command\n");
+        return -1;
+    }
+    // Read output of whoami command
+    if(!fgets(buffer, sizeof(buffer), fp)) {
+        // If fgets failed, print error, close stream, and return -1 for failure
+        fprintf(stderr, "Error: Failed to read whoami output\n");
+        pclose(fp);
+        fp = NULL;
+        return -1;
+    }
+    // Close stream
+    pclose(fp);
+    fp = NULL;
+    // Remove newline character from username and null-terminates
+    buffer[strcspn(buffer, "\r\n")] = '\0';
+    // Check if username is empty
+    size_t len = strlen(buffer);
+    if(len == 0) {
+        fprintf(stderr, "Error: Username cannot be empty\n");
+        return -1;
+    }
+    // Validate if username contains only ASCII/alphanumeric characters
+    for(size_t i = 0; i < len; i++) {
+        if(!isprint((unsigned char)buffer[i]) || !isalnum((unsigned char)buffer[i])) {
+            fprintf(stderr, "Error: Username contains invalid characters\n");
+            return -1;
+        }
+    }
+
+    // Copy username to settings struct
+    strncpy(settings.username, buffer, sizeof(settings.username) - 1);
+    // Return success
+    return 0;
 }
 
 void handle_signal(int signal) {
