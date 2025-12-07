@@ -54,6 +54,8 @@ int process_args(int argc, char *argv[]) {
     settings.server.sin_family = AF_INET; //ipv4 connection
     settings.server.sin_port = htons(8080); // default port 8080
     inet_pton(AF_INET, "127.0.0.1", &settings.server.sin_addr); // default IP
+    settings.socket_fd = -1; // default socket fd
+    settings.quiet = false; // default quiet mode off
     // Toggles
     int ip_on = 0;
     int domain_on = 0;
@@ -63,7 +65,7 @@ int process_args(int argc, char *argv[]) {
         if(strcmp(argv[i], "--help") == 0){ // Check for --help flag
             // Print help message and return 0 for success
             print_help(); 
-            return 0;
+            return 1;
         } else if (strcmp(argv[i], "--port") == 0) { // Check for --port flag
             // Check for next argument
             if(i+1 >= argc){
@@ -200,13 +202,32 @@ void* receive_messages_thread(void* arg) {
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
 
-    // parse arguments
+    // Parse arguments
+    int arg_result = process_args(argc, argv);
+    if(arg_result == 1) return 0; // help message printed
+    if(arg_result == -1) return 1; // error parsing arguments
 
-    // get username
+    // Get username
+    if(get_username() != 0) {
+        return 1; // error getting username
+    }
 
-    // create socket
+    // Create socket
+    settings.socket_fd = socket(AF_INET, SOCK_STREAM, 0);
 
-    // connect to server
+    // Check for socket creation error
+    if(settings.socket_fd < 0) {
+        fprintf(stderr, "Error: Failed to create socket - %s\n", strerror(errno));
+        return 1;
+    }
+    // Connect to server
+    if(connect(settings.socket_fd, (struct sockaddr*)&settings.server, sizeof(settings.server)) < 0) {
+        // Error connecting to server
+        fprintf(stderr, "Error: Failed to connect to server - %s\n", strerror(errno));
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // create and send login message
 
@@ -220,4 +241,5 @@ int main(int argc, char *argv[]) {
     // wait for the thread / clean up
 
     // cleanup and return
+    return 0;
 }
