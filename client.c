@@ -343,6 +343,9 @@ ssize_t perform_full_write(int fd, const void *buf, size_t n) {
     return (ssize_t)total_written;
 }
 
+// TODO: HIGHLIGHTING NOT WORKING
+
+
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
 
@@ -398,12 +401,74 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // while some condition(s) are true
-        // read a line from STDIN
-        // do some error checking (handle EOF, EINTR, etc.)
-        // send message to the server
-    
+    // Declare buffer and current size
+    char *line_buf = NULL;
+    size_t line_buf_size = 0;
+
+    // Main loop to read from STDIN and send messages to server
+    while(settings.running) {
+        // Read line from STDIN
+        ssize_t nread = getline(&line_buf, &line_buf_size, stdin);
+        // Check for errors or EOF
+        if(nread < 0) {
+            // If error occured, check if its EOF
+            if(feof(stdin)) {
+                // On EOF (which is CTRL + D) send a logut message
+                message_t logout_msg = {0};
+                logout_msg.type = htonl(LOGOUT);
+                perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
+            }
+            // Stop running and break from loop
+            settings.running = false;
+            break;
+        }
+
+        // Remove newline and carriage character from input
+        line_buf[strcspn(line_buf, "\r\n")] = '\0';
+        size_t len = strlen(line_buf); // Length of input line
+
+        // Validate length (1-1023 characters)
+        if(len == 0 || len > 1023) {    
+            fprintf(stderr, "Error: Message too long\n");
+            continue; // Skip sending this message
+        }
+
+        // Validate printable ASCII characters only
+        bool contains_nonprintable = false;
+        for(int i = 0; i < len; i++) {
+            if(!isprint((unsigned char)line_buf[i])) {
+                contains_nonprintable = true;
+                break;
+            }
+        }
+        if(contains_nonprintable) {
+            fprintf(stderr, "Error: Message contains non-printable characters\n");
+            continue; 
+        }
+
+        // Create message struct and fill with text and type of message
+        message_t output_msg = {0};
+        output_msg.type = htonl(MESSAGE_SEND);
+        strncpy(output_msg.message, line_buf, sizeof(output_msg.message) - 1);
+        // Send message to server and check for errors
+        if(perform_full_write(settings.socket_fd, &output_msg, sizeof(output_msg)) != sizeof(output_msg)) {
+            fprintf(stderr, "Error: Failed to send message: %s\n", strerror(errno));
+            settings.running = false;
+            break; 
+        }
+    }
+
+    // Free line buffer, if allocated
+    if(line_buf) {
+        free(line_buf);
+        line_buf = NULL;
+    }    
     // wait for the thread / clean up
+    pthread_join(recv_thread, NULL);
+    if(settings.socket_fd >= 0) {
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+    }
 
     // cleanup and return
     return 0;
