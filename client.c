@@ -269,7 +269,7 @@ void* receive_messages_thread(void* arg) {
                         length_left -= space;
 
                         // Create bell and color codes for mention
-                        int n = sprintf(dst, "%s%s%s", COLOR_RED, "\a", COLOR_RESET);
+                        int n = snprintf(dst, length_left, "\a%s%s%s", COLOR_RED, username_ptr, COLOR_RESET);
                         // Advance output pointer and decrements remaining length
                         dst += n;
                         length_left -= n;
@@ -294,14 +294,12 @@ void* receive_messages_thread(void* arg) {
                 printf("[%s] %s: %s\n", tbuffer, msg.username, output_message);
                 // Flush stdout and break out of conditional 
                 fflush(stdout);
-                break;
             } 
             // for system types, print the message in gray with username SYSTEM
             else if (msg_type == SYSTEM) {
                 printf("%s[SYSTEM]: %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
                 // Flush stdout and break out of conditional 
                 fflush(stdout);
-                break;
             }
             // for disconnect types, print the reason in red with username DISCONNECT and exit
             else if(msg_type == DISCONNECT) {
