@@ -390,6 +390,13 @@ int main(int argc, char *argv[]) {
     // create and start receive messages thread
     settings.running = true; // set running flag to true to let threads run
     pthread_t recv_thread;
+    // Create thread and check for errors
+    if(pthread_create(&recv_thread, NULL, receive_messages_thread, NULL) != 0){
+        fprintf(stderr, "Error: Failed to create receive messages thread: %s\n", strerror(errno));
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // while some condition(s) are true
         // read a line from STDIN
