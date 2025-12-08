@@ -235,7 +235,7 @@ void* receive_messages_thread(void* arg) {
         uint32_t msg_type = ntohl(msg.type);
         uint32_t msg_timestamp = ntohl(msg.timestamp);
         // for message types, print the message and do highlight parsing (if not quiet)
-        if(type == MESSAGE_RECV) {
+        if(msg_type == MESSAGE_RECV) {
             // Declare buffer for timestamp and format it
             char tbuffer[32];
             time_t t = (time_t)msg_timestamp;
@@ -249,9 +249,9 @@ void* receive_messages_thread(void* arg) {
                 const char *username_ptr = settings.username;
                 size_t username_len = strlen(username_ptr);
                 const char *src = msg.message;
-                char *dst = out;
+                char *dst = output_message;
                 // Variable to track how much space is left in output buffer to prevent overflow
-                size_t length_left = sizeof(out) - 1; 
+                size_t length_left = sizeof(output_message) - 1; 
                 // Loop through source message and look for mention occurences
                 while(*src && length_left > 0) {
                     // Use strstr() to find next occurrence of username in message
@@ -281,25 +281,43 @@ void* receive_messages_thread(void* arg) {
                         *dst++ = *src++;
                         length_left--;  
                     }
-                    // Null-terminate output buffer
-                    *dst = '\0';
+                }
+                // Null-terminate output buffer
+                *dst = '\0';
                     
                 } else{
                     // Otherwise, no highlight parsing, copy message directly
-                    strncpy(out, msg.message, sizeof(out) - 1);
-                    out[sizeof(out) - 1] = '\0'; // ensure null-termination
+                    strncpy(output_message, msg.message, sizeof(output_message) - 1);
+                    output_message[sizeof(output_message) - 1] = '\0'; // ensure null-termination
                 }   
                 // Print final formatted message
-                printf("[%s] %s: %s\n", tbuffer, msg.username, out);
+                printf("[%s] %s: %s\n", tbuffer, msg.username, output_message);
                 // Flush stdout and break out of conditional 
                 fflush(stdout);
                 break;
             } 
-                
-
             // for system types, print the message in gray with username SYSTEM
+            else if (msg_type == SYSTEM) {
+                printf("%s[SYSTEM]: %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
+                // Flush stdout and break out of conditional 
+                fflush(stdout);
+                break;
+            }
             // for disconnect types, print the reason in red with username DISCONNECT and exit
+            else if(msg_type == DISCONNECT) {
+                printf("%s[DISCONNECT]: %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
+                // Flush stdout, stop running messages, and break out of conditional
+                fflush(stdout);
+                settings.running = false; 
+                break;
+            }
             // for anything else, print an error
+            else{
+                fprintf(stderr, "Error: Unknown message type: %u\n", msg_type);
+                fflush(stderr);
+                break;
+            }
+        }
     return NULL;
 }
 
