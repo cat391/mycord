@@ -199,15 +199,104 @@ void handle_signal(int signal) {
     return;
 }
 
-ssize_t perform_full_read(void *buf, size_t n) {
-    return -1;
+// Helper the guarantees full read of n bytes, returns number of bytes read or -1 on error
+ssize_t perform_full_read(int fd, void *buf, size_t n) {
+    // Declare pointer to buffer and total read counter
+    char *ptr = buf;
+    size_t total_read = 0;
+    // Loop until all bytes are read
+    while(total_read < n) {
+        ssize_t bytes_read = read(fd, ptr + total_read, n - total_read);
+        if(bytes_read < 0) {
+            if(errno == EINTR) continue; // Interrupted
+            return -1; // Actual error
+        }
+        // If no progress made, return -1 for failure
+        if(bytes_read == 0) return -1;  
+        // Add to total read
+        total_read += bytes_read;
+    }
+    // Return number of bytes read
+    return (ssize_t)total_read;
 }
 
 void* receive_messages_thread(void* arg) {
-    // while some condition(s) are true
+    // Declare message variable
+    message_t msg;
+    // Loop while running flag is true
+    while(settings.running) {
         // read message from the server (ensure no short reads)
+        if(perform_full_read(settings.socket_fd, &msg, sizeof(msg)) != sizeof(msg)) {
+            // If error has occured, stop messages running and break from loop
+            settings.running = false;
+            break;
+        }
         // check the message type
-            // for message types, print the message and do highlight parsing (if not quiet)
+        uint32_t msg_type = ntohl(msg.type);
+        uint32_t msg_timestamp = ntohl(msg.timestamp);
+        // for message types, print the message and do highlight parsing (if not quiet)
+        if(type == MESSAGE_RECV) {
+            // Declare buffer for timestamp and format it
+            char tbuffer[32];
+            time_t t = (time_t)msg_timestamp;
+            strftime(tbuffer, sizeof(tbuffer), "%Y-%m-%d %H:%M:%S", localtime(&t));
+
+            char output_message[2048]; // buffer for final output message
+
+            // Do highlight parsing if not in quiet mode
+            if(!settings.quiet) {
+                // Obtain username, message ptr, and destination ptr
+                const char *username_ptr = settings.username;
+                size_t username_len = strlen(username_ptr);
+                const char *src = msg.message;
+                char *dst = out;
+                // Variable to track how much space is left in output buffer to prevent overflow
+                size_t length_left = sizeof(out) - 1; 
+                // Loop through source message and look for mention occurences
+                while(*src && length_left > 0) {
+                    // Use strstr() to find next occurrence of username in message
+                    const char *mention_pos = strstr(src, username_ptr);
+                    // Check if mention was found and an @ proceeds it (checks to make sure there is a character before username)
+                    if(mention_pos && mention_pos > msg.message && *(mention_pos -1) == '@'){
+                        // Calculates how many cahracters are between current src and mention position
+                        size_t space = (size_t)(mention_pos-src);
+                        // Ensure more than remaining capcity is not copied
+                        if(space > length_left) space = length_left;
+                        // Copy non-mention part to output buffer
+                        memcpy(dst, src, space);
+                        // Advance output pointer and decrements remaining length
+                        dst += space;
+                        length_left -= space;
+
+                        // Create bell and color codes for mention
+                        int n = sprintf(dst, "%s%s%s", COLOR_RED, "\a", COLOR_RESET);
+                        // Advance output pointer and decrements remaining length
+                        dst += n;
+                        length_left -= n;
+
+                        // Change src pointer to after the mention
+                        src = mention_pos + username_len;
+                    } else{
+                        // No more mentions found, copy char and continue
+                        *dst++ = *src++;
+                        length_left--;  
+                    }
+                    // Null-terminate output buffer
+                    *dst = '\0';
+                    
+                } else{
+                    // Otherwise, no highlight parsing, copy message directly
+                    strncpy(out, msg.message, sizeof(out) - 1);
+                    out[sizeof(out) - 1] = '\0'; // ensure null-termination
+                }   
+                // Print final formatted message
+                printf("[%s] %s: %s\n", tbuffer, msg.username, out);
+                // Flush stdout and break out of conditional 
+                fflush(stdout);
+                break;
+            } 
+                
+
             // for system types, print the message in gray with username SYSTEM
             // for disconnect types, print the reason in red with username DISCONNECT and exit
             // for anything else, print an error
@@ -273,6 +362,7 @@ int main(int argc, char *argv[]) {
     strncpy(login_msg.username, settings.username, sizeof(login_msg.username) - 1);
     // Preform full write of login message and check for errors
     if(perform_full_write(settings.socket_fd, &login_msg, sizeof(login_msg)) != sizeof(login_msg)) {
+        // If error has occured, print error message, close socket, and return 1
         fprintf(stderr, "Error: Failed to send login message: %s\n", strerror(errno));
         close(settings.socket_fd);
         settings.socket_fd = -1;
@@ -280,6 +370,8 @@ int main(int argc, char *argv[]) {
     }
 
     // create and start receive messages thread
+    settings.running = true; // set running flag to true to let threads run
+    pthread_t recv_thread;
 
     // while some condition(s) are true
         // read a line from STDIN
