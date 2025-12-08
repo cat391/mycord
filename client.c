@@ -12,8 +12,23 @@
 #include <ctype.h>
 #include <stdint.h>
 
-// typedef enum MessageType { ... } message_type_t;
-// typedef struct __attribute__((packed)) Message { ... } message_t;
+typedef enum MessageType {
+    LOGIN,
+    LOGOUT,
+    MESSAGE_SEND,
+    MESSAGE_RECV = 10,
+    DISCONNECT = 12,
+    SYSTEM
+} message_type_t;
+
+typedef struct __attribute__((packed)) Message { 
+    uint32_t type;
+    uint32_t timestamp;
+    char username[32];
+    char message[1024];
+} message_t;
+
+
 typedef struct Settings {
     struct sockaddr_in server;
     bool quiet;
@@ -199,6 +214,28 @@ void* receive_messages_thread(void* arg) {
     return NULL;
 }
 
+// Helper that guanrantees full write of n bytes, returns number of bytes written or -1 on error
+ssize_t perform_full_write(int fd, const void *buf, size_t n) {
+    // Declare pointer to buffer and total written counter
+    const char *ptr = buf;
+    size_t total_written = 0;
+    // Loop until all bytes are written
+    while(total_written < n) {
+        ssize_t bytes_written = write(fd, ptr + total_written, n - total_written);
+        if(bytes_written < 0) {
+            if(errno == EINTR) continue; // Interrupted
+            return -1; // Actual error
+        }
+        // If no progress made, return -1 for failure
+        if(bytes_written == 0) return -1;
+
+        // Add to total written
+        total_written += bytes_written;
+    }
+    // Return number of bytes written
+    return (ssize_t)total_written;
+}
+
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
 
@@ -217,19 +254,30 @@ int main(int argc, char *argv[]) {
 
     // Check for socket creation error
     if(settings.socket_fd < 0) {
-        fprintf(stderr, "Error: Failed to create socket - %s\n", strerror(errno));
+        fprintf(stderr, "Error: Failed to create socket: %s\n", strerror(errno));
         return 1;
     }
     // Connect to server
     if(connect(settings.socket_fd, (struct sockaddr*)&settings.server, sizeof(settings.server)) < 0) {
         // Error connecting to server
-        fprintf(stderr, "Error: Failed to connect to server - %s\n", strerror(errno));
+        fprintf(stderr, "Error: Failed to connect to server: %s\n", strerror(errno));
         close(settings.socket_fd);
         settings.socket_fd = -1;
         return 1;
     }
 
     // create and send login message
+    message_t login_msg = {0};
+    login_msg.type = htonl(LOGIN);
+    // Set username
+    strncpy(login_msg.username, settings.username, sizeof(login_msg.username) - 1);
+    // Preform full write of login message and check for errors
+    if(perform_full_write(settings.socket_fd, &login_msg, sizeof(login_msg)) != sizeof(login_msg)) {
+        fprintf(stderr, "Error: Failed to send login message: %s\n", strerror(errno));
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // create and start receive messages thread
 
