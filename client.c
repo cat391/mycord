@@ -42,6 +42,10 @@ static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
 
+// Forward declarations so functions can be defined in any order
+ssize_t perform_full_write(int fd, const void *buf, size_t n);
+ssize_t perform_full_read(int fd, void *buf, size_t n);
+
 // Helper function to print "--help" message
 void print_help(void){
     printf(
@@ -195,8 +199,17 @@ int get_username() {
     return 0;
 }
 
+// Signal handler to gracefully handle termination signals
 void handle_signal(int signal) {
-    return;
+    if(settings.running && settings.socket_fd >= 0) {
+        // Create logout message
+        message_t logout_msg = {0};
+        logout_msg.type = htonl(LOGOUT);
+        // Send logout message to server
+        perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
+    }
+    // Set running flag to false to stop threads
+    settings.running = false;
 }
 
 // Helper the guarantees full read of n bytes, returns number of bytes read or -1 on error
@@ -341,11 +354,17 @@ ssize_t perform_full_write(int fd, const void *buf, size_t n) {
     return (ssize_t)total_written;
 }
 
-// TODO: HIGHLIGHTING NOT WORKING
-
-
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
+    // Create sigaction struct
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_signal; // Set handler function
+    sigemptyset(&sa.sa_mask); // Initialize signal set to empty
+    sa.sa_flags = 0; // Specify no special flags
+    // Set up handlers for SIGINT and SIGTERM
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
 
     // Parse arguments
     int arg_result = process_args(argc, argv);
