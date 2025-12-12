@@ -41,6 +41,8 @@ static char* COLOR_RED = "\033[31m";
 static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
+// Flag to indiciate if client has been stopped suddenly
+static int stop_flag = 0;
 
 // Forward declarations so functions can be defined in any order
 ssize_t perform_full_write(int fd, const void *buf, size_t n);
@@ -201,13 +203,8 @@ int get_username() {
 
 // Signal handler to gracefully handle termination signals
 void handle_signal(int signal) {
-    if(settings.running && settings.socket_fd >= 0) {
-        // Create logout message
-        message_t logout_msg = {0};
-        logout_msg.type = htonl(LOGOUT);
-        // Send logout message to server
-        perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
-    }
+    // Set stop_flag to indicate sudden stop
+    stop_flag = 1;
     // Set running flag to false to stop threads
     settings.running = false;
 }
@@ -479,6 +476,14 @@ int main(int argc, char *argv[]) {
             settings.running = false;
             break; 
         }
+    }
+    // Check for stop_flag to indicate sudden stop (outside of signal handler to make async-signal safe)
+    if(stop_flag && settings.socket_fd >= 0) {
+        // Create logout message
+        message_t logout_msg = {0};
+        logout_msg.type = htonl(LOGOUT);
+        // Send logout message to server
+        perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
     }
 
     // Free line buffer, if allocated
