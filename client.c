@@ -137,7 +137,7 @@ int process_args(int argc, char *argv[]) {
             // Resolve ip address using gethostbyname
             struct hostent *he = gethostbyname(argv[++i]);
             // Check if gethostbyname failed
-            if(he == NULL) {
+            if(he == NULL || he->h_addr_list[0] == NULL || he->h_addr_list == NULL) {
                 fprintf(stderr, "Error: Failed to resolve domain name - %s\n", argv[i]);
                 return -1;
             }
@@ -449,7 +449,7 @@ int main(int argc, char *argv[]) {
 
         // Validate length (1-1023 characters)
         if(len == 0 || len > 1023) {    
-            fprintf(stderr, "Error: Message too long\n");
+            fprintf(stderr, "Error: Invalid message length \n");
             continue; // Skip sending this message
         }
 
