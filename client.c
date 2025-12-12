@@ -310,13 +310,13 @@ void* receive_messages_thread(void* arg) {
             } 
             // for system types, print the message in gray with username SYSTEM
             else if (msg_type == SYSTEM) {
-                printf("%s[SYSTEM]: %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
+                printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
                 // Flush stdout and break out of conditional 
                 fflush(stdout);
             }
             // for disconnect types, print the reason in red with username DISCONNECT and exit
             else if(msg_type == DISCONNECT) {
-                printf("%s[DISCONNECT]: %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
+                printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
                 // Flush stdout, stop running messages, and break out of conditional
                 fflush(stdout);
                 settings.running = false; 
