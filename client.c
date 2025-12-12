@@ -272,7 +272,7 @@ void* receive_messages_thread(void* arg) {
                     // Check if mention was found and an @ proceeds it (checks to make sure there is a character before username)
                     if(mention_pos && mention_pos > msg.message && *(mention_pos -1) == '@'){
                         // Calculates how many cahracters are between current src and mention position
-                        size_t space = (size_t)(mention_pos-src);
+                        size_t space = (size_t)(mention_pos-src -1); // -1 to account for @
                         // Ensure more than remaining capcity is not copied
                         if(space > length_left) space = length_left;
                         // Copy non-mention part to output buffer
@@ -282,7 +282,13 @@ void* receive_messages_thread(void* arg) {
                         length_left -= space;
 
                         // Create bell and color codes for mention
-                        int n = snprintf(dst, length_left, "\a%s%s%s", COLOR_RED, username_ptr, COLOR_RESET);
+                        int n = snprintf(dst, length_left, "\a%s@%s%s", COLOR_RED, username_ptr, COLOR_RESET);
+                        // Quick check for snprintf errors or overflow
+                        if (n < 0 || (size_t)n >= length_left) {
+                            length_left = 0;
+                            break;
+                        }
+
                         // Advance output pointer and decrements remaining length
                         dst += n;
                         length_left -= n;
