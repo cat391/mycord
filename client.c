@@ -18,7 +18,7 @@ typedef enum MessageType {
     MESSAGE_SEND,
     MESSAGE_RECV = 10,
     DISCONNECT = 12,
-    SYSTEM
+    SYSTEM = 13
 } message_type_t;
 
 typedef struct __attribute__((packed)) Message { 
@@ -37,12 +37,12 @@ typedef struct Settings {
     char username[32];
 } settings_t;
 
-static char* COLOR_RED = "\033[31m";
-static char* COLOR_GRAY = "\033[90m";
-static char* COLOR_RESET = "\033[0m";
+static const char* COLOR_RED = "\033[31m";
+static const char* COLOR_GRAY = "\033[90m";
+static const char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
-// Flag to indiciate if client has been stopped suddenly
-static int stop_flag = 0;
+// Flag to indicate if client has been stopped suddenly; set by signal handler
+static volatile sig_atomic_t stop_flag = 0;
 
 // Forward declarations so functions can be defined in any order
 ssize_t perform_full_write(int fd, const void *buf, size_t n);
@@ -136,8 +136,8 @@ int process_args(int argc, char *argv[]) {
             }
             // Resolve ip address using gethostbyname
             struct hostent *he = gethostbyname(argv[++i]);
-            // Check if gethostbyname failed
-            if(he == NULL || he->h_addr_list[0] == NULL || he->h_addr_list == NULL) {
+            // Check if gethostbyname failed or returned no IPv4 results
+            if(he == NULL || he->h_addr_list == NULL || he->h_addr_list[0] == NULL) {
                 fprintf(stderr, "Error: Failed to resolve domain name - %s\n", argv[i]);
                 return -1;
             }
@@ -241,6 +241,9 @@ void* receive_messages_thread(void* arg) {
             settings.running = false;
             break;
         }
+        // ensure buffers are null-terminated in case the server sent edge values
+        msg.username[sizeof(msg.username) - 1] = '\0';
+        msg.message[sizeof(msg.message) - 1] = '\0';
         // check the message type
         uint32_t msg_type = ntohl(msg.type);
         uint32_t msg_timestamp = ntohl(msg.timestamp);
@@ -255,83 +258,58 @@ void* receive_messages_thread(void* arg) {
 
             // Do highlight parsing if not in quiet mode
             if(!settings.quiet) {
-                // Obtain username, message ptr, and destination ptr
                 const char *username_ptr = settings.username;
                 size_t username_len = strlen(username_ptr);
                 const char *src = msg.message;
                 char *dst = output_message;
-                // Variable to track how much space is left in output buffer to prevent overflow
-                size_t length_left = sizeof(output_message) - 1; 
-                // Loop through source message and look for mention occurences
+                size_t length_left = sizeof(output_message) - 1;
                 while(*src && length_left > 0) {
-                    // Use strstr() to find next occurrence of username in message
-                    const char *mention_pos = strstr(src, username_ptr);
-                    // Check if mention was found and an @ proceeds it (checks to make sure there is a character before username)
-                    if(mention_pos && mention_pos > msg.message && *(mention_pos -1) == '@'){
-                        // Calculates how many cahracters are between current src and mention position
-                        size_t space = (size_t)(mention_pos-src -1); // -1 to account for @
-                        // Ensure more than remaining capcity is not copied
-                        if(space > length_left) space = length_left;
-                        // Copy non-mention part to output buffer
-                        memcpy(dst, src, space);
-                        // Advance output pointer and decrements remaining length
-                        dst += space;
-                        length_left -= space;
-
-                        // Create bell and color codes for mention
-                        int n = snprintf(dst, length_left, "\a%s@%s%s", COLOR_RED, username_ptr, COLOR_RESET);
-                        // Quick check for snprintf errors or overflow
-                        if (n < 0 || (size_t)n >= length_left) {
+                    if(*src == '@' && username_len > 0 && strncmp(src + 1, username_ptr, username_len) == 0) {
+                        int n = snprintf(dst, length_left + 1, "\a%s@%s%s", COLOR_RED, username_ptr, COLOR_RESET);
+                        if(n < 0 || (size_t)n > length_left) {
                             length_left = 0;
                             break;
                         }
-
-                        // Advance output pointer and decrements remaining length
                         dst += n;
-                        length_left -= n;
-
-                        // Change src pointer to after the mention
-                        src = mention_pos + username_len;
-                    } else{
-                        // No more mentions found, copy char and continue
+                        src += username_len + 1; // skip '@' + username
+                        length_left -= (size_t)n;
+                    } else {
                         *dst++ = *src++;
-                        length_left--;  
+                        length_left--;
                     }
                 }
-                // Null-terminate output buffer
                 *dst = '\0';
-                    
-                } else{
-                    // Otherwise, no highlight parsing, copy message directly
-                    strncpy(output_message, msg.message, sizeof(output_message) - 1);
-                    output_message[sizeof(output_message) - 1] = '\0'; // ensure null-termination
-                }   
-                // Print final formatted message
-                printf("[%s] %s: %s\n", tbuffer, msg.username, output_message);
-                // Flush stdout and break out of conditional 
-                fflush(stdout);
-            } 
-            // for system types, print the message in gray with username SYSTEM
-            else if (msg_type == SYSTEM) {
-                printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
-                // Flush stdout and break out of conditional 
-                fflush(stdout);
+            } else {
+                // Otherwise, no highlight parsing, copy message directly
+                strncpy(output_message, msg.message, sizeof(output_message) - 1);
+                output_message[sizeof(output_message) - 1] = '\0'; // ensure null-termination
             }
-            // for disconnect types, print the reason in red with username DISCONNECT and exit
-            else if(msg_type == DISCONNECT) {
-                printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
-                // Flush stdout, stop running messages, and break out of conditional
-                fflush(stdout);
-                settings.running = false; 
-                break;
-            }
-            // for anything else, print an error
-            else{
-                fprintf(stderr, "Error: Unknown message type: %u\n", msg_type);
-                fflush(stderr);
-                break;
-            }
+            // Print final formatted message
+            printf("[%s] %s: %s\n", tbuffer, msg.username, output_message);
+            // Flush stdout and break out of conditional 
+            fflush(stdout);
+        } 
+        // for system types, print the message in gray with username SYSTEM
+        else if (msg_type == SYSTEM) {
+            printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
+            // Flush stdout and break out of conditional 
+            fflush(stdout);
         }
+        // for disconnect types, print the reason in red with username DISCONNECT and exit
+        else if(msg_type == DISCONNECT) {
+            printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
+            // Flush stdout, stop running messages, and break out of conditional
+            fflush(stdout);
+            settings.running = false; 
+            break;
+        }
+        // for anything else, print an error
+        else{
+            fprintf(stderr, "Error: Unknown message type: %u\n", msg_type);
+            fflush(stderr);
+            break;
+        }
+    }
     return NULL;
 }
 
@@ -358,6 +336,11 @@ ssize_t perform_full_write(int fd, const void *buf, size_t n) {
 }
 
 int main(int argc, char *argv[]) {
+    int retcode = 0;               // track exit status
+    bool recv_started = false;     // track if receive thread was created
+    pthread_t recv_thread;
+    char *line_buf = NULL;         // getline buffer
+    size_t line_buf_size = 0;      // current getline buffer size
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
     // Create sigaction struct
     struct sigaction sa = {0};
@@ -371,12 +354,13 @@ int main(int argc, char *argv[]) {
 
     // Parse arguments
     int arg_result = process_args(argc, argv);
-    if(arg_result == 1) return 0; // help message printed
-    if(arg_result == -1) return 1; // error parsing arguments
+    if(arg_result == 1) goto cleanup; // help message printed
+    if(arg_result == -1) { retcode = 1; goto cleanup; } // error parsing arguments
 
     // Get username
     if(get_username() != 0) {
-        return 1; // error getting username
+        retcode = 1;
+        goto cleanup; // error getting username
     }
 
     // Create socket
@@ -385,7 +369,8 @@ int main(int argc, char *argv[]) {
     // Check for socket creation error
     if(settings.socket_fd < 0) {
         fprintf(stderr, "Error: Failed to create socket: %s\n", strerror(errno));
-        return 1;
+        retcode = 1;
+        goto cleanup;
     }
     // Connect to server
     if(connect(settings.socket_fd, (struct sockaddr*)&settings.server, sizeof(settings.server)) < 0) {
@@ -393,7 +378,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Error: Failed to connect to server: %s\n", strerror(errno));
         close(settings.socket_fd);
         settings.socket_fd = -1;
-        return 1;
+        retcode = 1;
+        goto cleanup;
     }
 
     // create and send login message
@@ -407,23 +393,21 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Error: Failed to send login message: %s\n", strerror(errno));
         close(settings.socket_fd);
         settings.socket_fd = -1;
-        return 1;
+        retcode = 1;
+        goto cleanup;
     }
 
     // create and start receive messages thread
     settings.running = true; // set running flag to true to let threads run
-    pthread_t recv_thread;
     // Create thread and check for errors
     if(pthread_create(&recv_thread, NULL, receive_messages_thread, NULL) != 0){
         fprintf(stderr, "Error: Failed to create receive messages thread: %s\n", strerror(errno));
         close(settings.socket_fd);
         settings.socket_fd = -1;
-        return 1;
+        retcode = 1;
+        goto cleanup;
     }
-
-    // Declare buffer and current size
-    char *line_buf = NULL;
-    size_t line_buf_size = 0;
+    recv_started = true;
 
     // Main loop to read from STDIN and send messages to server
     while(settings.running) {
@@ -442,6 +426,10 @@ int main(int argc, char *argv[]) {
             settings.running = false;
             break;
         }
+        // Stop processing if a disconnect or other stop was requested while waiting for input
+        if(!settings.running) {
+            break;
+        }
 
         // Remove newline and carriage character from input
         line_buf[strcspn(line_buf, "\r\n")] = '\0';
@@ -449,7 +437,7 @@ int main(int argc, char *argv[]) {
 
         // Validate length (1-1023 characters)
         if(len == 0 || len > 1023) {    
-            fprintf(stderr, "Error: Invalid message length \n");
+            fprintf(stderr, "Error: Invalid message length\n");
             continue; // Skip sending this message
         }
 
@@ -470,10 +458,15 @@ int main(int argc, char *argv[]) {
         message_t output_msg = {0};
         output_msg.type = htonl(MESSAGE_SEND);
         strncpy(output_msg.message, line_buf, sizeof(output_msg.message) - 1);
+        // If the server already asked us to stop, do not send anything further
+        if(!settings.running) {
+            break;
+        }
         // Send message to server and check for errors
         if(perform_full_write(settings.socket_fd, &output_msg, sizeof(output_msg)) != sizeof(output_msg)) {
             fprintf(stderr, "Error: Failed to send message: %s\n", strerror(errno));
             settings.running = false;
+            retcode = 1;
             break; 
         }
     }
@@ -486,18 +479,17 @@ int main(int argc, char *argv[]) {
         perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
     }
 
-    // Free line buffer, if allocated
+cleanup:
     if(line_buf) {
         free(line_buf);
         line_buf = NULL;
-    }    
-    // wait for the thread / clean up
-    pthread_join(recv_thread, NULL);
+    }
     if(settings.socket_fd >= 0) {
         close(settings.socket_fd);
         settings.socket_fd = -1;
     }
-
-    // cleanup and return
-    return 0;
+    if(recv_started) {
+        pthread_join(recv_thread, NULL);
+    }
+    return retcode;
 }
