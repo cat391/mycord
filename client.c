@@ -11,6 +11,8 @@
 #include <signal.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 
 typedef enum MessageType {
     LOGIN,
@@ -32,26 +34,55 @@ typedef struct __attribute__((packed)) Message {
 typedef struct Settings {
     struct sockaddr_in server;
     bool quiet;
+    bool tui;
     int socket_fd;
     bool running;
     char username[32];
 } settings_t;
 
+// Color codes for message rendering and TUI accents
 static const char* COLOR_RED = "\033[31m";
 static const char* COLOR_GRAY = "\033[90m";
+static const char* COLOR_BOLD = "\033[1m";
+static const char* COLOR_BLUE = "\033[34m";
+static const char* COLOR_LIGHT_BLUE = "\033[94m";
 static const char* COLOR_RESET = "\033[0m";
+
+// Box drawing glyphs for the TUI input
+static const char* BOX_TL = "┌";
+static const char* BOX_TR = "┐";
+static const char* BOX_BL = "└";
+static const char* BOX_BR = "┘";
+static const char* BOX_H = "─";
+static const char* BOX_V = "│";
+
 static settings_t settings = {0};
+static bool tui_enabled = false; // Toggle for --tui mode
+static bool tui_active = false; // True when terminal is in alt buffer/raw mode
+static int tui_scroll_offset = 0; // How far back we are scrolled
+static char tui_input[1024] = {0}; // Input buffer for TUI mode
+static size_t tui_input_len = 0; // Current length of TUI input
+static struct termios tui_orig_termios; // Saved terminal settings
+
+typedef struct {
+    char **lines;
+    size_t count;
+    size_t cap;
+} tui_log_t;
+static tui_log_t tui_log = {0}; // Log of rendered lines for TUI
+static pthread_mutex_t tui_lock = PTHREAD_MUTEX_INITIALIZER;
 // Flag to indicate if client has been stopped suddenly; set by signal handler
 static volatile sig_atomic_t stop_flag = 0;
 
 // Forward declarations so functions can be defined in any order
 ssize_t perform_full_write(int fd, const void *buf, size_t n);
 ssize_t perform_full_read(int fd, void *buf, size_t n);
+void tui_redraw(void);
 
 // Helper function to print "--help" message
 void print_help(void){
     printf(
-        "usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]\n"
+        "usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet] [--tui]\n"
         "\n"
         "mycord client\n"
         "\n"
@@ -61,6 +92,7 @@ void print_help(void){
         "  --ip IP               IP to connect to (default: \"127.0.0.1\")\n"
         "  --domain DOMAIN       Domain name to connect to (if domain is specified, IP must not be)\n"
         "  --quiet               do not perform alerts or mention highlighting\n"
+        "  --tui                 enable text UI mode (input at bottom, scrollable messages)\n"
         "\n"
         "examples:\n"
         "  ./client --help (prints the above message)\n"
@@ -77,6 +109,7 @@ int process_args(int argc, char *argv[]) {
     inet_pton(AF_INET, "127.0.0.1", &settings.server.sin_addr); // default IP
     settings.socket_fd = -1; // default socket fd
     settings.quiet = false; // default quiet mode off
+    settings.tui = false; // default TUI mode off
     // Toggles
     int ip_on = 0;
     int domain_on = 0;
@@ -147,6 +180,8 @@ int process_args(int argc, char *argv[]) {
             domain_on = 1;
         } else if (strcmp(argv[i], "--quiet") == 0) { // Check for --quiet flag
             settings.quiet = true;
+        } else if (strcmp(argv[i], "--tui") == 0) {
+            settings.tui = true;
         } else { // Unknown argument
             fprintf(stderr, "Error: Unknown argument - %s\n", argv[i]);
             return -1;
@@ -230,6 +265,173 @@ ssize_t perform_full_read(int fd, void *buf, size_t n) {
     return (ssize_t)total_read;
 }
 
+// Duplicate helper for TUI log
+static char* tui_strdup(const char *s) {
+    if(!s) return NULL;
+    size_t len = strlen(s);
+    char *copy = malloc(len + 1);
+    if(copy) memcpy(copy, s, len + 1);
+    return copy;
+}
+
+static void tui_log_append(const char *line) {
+    if(!tui_enabled) return;
+    // Append a new rendered line to the scrollback buffer
+    pthread_mutex_lock(&tui_lock);
+    if(tui_log.count + 1 > tui_log.cap) {
+        size_t new_cap = tui_log.cap ? tui_log.cap * 2 : 64;
+        char **new_lines = realloc(tui_log.lines, new_cap * sizeof(char*));
+        if(!new_lines) {
+            pthread_mutex_unlock(&tui_lock);
+            return;
+        }
+        tui_log.lines = new_lines;
+        tui_log.cap = new_cap;
+    }
+    tui_log.lines[tui_log.count] = tui_strdup(line ? line : "");
+    tui_log.count++;
+    pthread_mutex_unlock(&tui_lock);
+    tui_redraw();
+}
+
+static void tui_clamp_scroll(size_t visible_rows) {
+    // Limit scroll offset to available history
+    size_t max_scroll = 0;
+    if(tui_log.count > visible_rows) {
+        max_scroll = tui_log.count - visible_rows;
+    }
+    if(tui_scroll_offset > (int)max_scroll) {
+        tui_scroll_offset = (int)max_scroll;
+    }
+}
+
+void tui_redraw(void) {
+    if(!tui_enabled || !tui_active) return;
+    pthread_mutex_lock(&tui_lock);
+    // Grab terminal size for layout
+    struct winsize ws = {0};
+    int rows = 24;
+    int cols = 80;
+    if(ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
+        rows = ws.ws_row;
+        cols = ws.ws_col;
+    }
+    size_t message_rows = rows > 2 ? (size_t)(rows - 2) : 0;
+    tui_clamp_scroll(message_rows);
+    size_t start = 0;
+    if(tui_log.count > message_rows) {
+        size_t offset = (size_t)tui_scroll_offset;
+        if(offset > tui_log.count - message_rows) offset = tui_log.count - message_rows;
+        start = tui_log.count - message_rows - offset;
+    }
+    size_t end = tui_log.count;
+    if(message_rows < end - start) {
+        end = start + message_rows;
+    }
+    printf("\033[2J\033[H"); // clear screen and move cursor home
+    for(size_t i = start; i < end; i++) {
+        fwrite(tui_log.lines[i], 1, strlen(tui_log.lines[i]), stdout);
+        if(i + 1 < end) putchar('\n');
+    }
+    // Draw input box top border
+    printf("\033[%d;1H", rows - 1);
+    if(cols >= 2) {
+        fputs(BOX_TL, stdout);
+        for(int i = 0; i < cols - 2; i++) fputs(BOX_H, stdout);
+        fputs(BOX_TR, stdout);
+    } else {
+        fputs(BOX_TL, stdout);
+    }
+    // Draw input line with box and prompt
+    printf("\033[%d;1H", rows);
+    size_t inner_width = cols >= 2 ? (size_t)(cols - 2) : 0;
+    size_t prompt_len = 2; // "> "
+    size_t max_display = inner_width > prompt_len ? inner_width - prompt_len : 0;
+    size_t display_len = tui_input_len;
+    const char *display_ptr = tui_input;
+    if(max_display && display_len > max_display) {
+        display_ptr = tui_input + (display_len - max_display);
+        display_len = max_display;
+    }
+    if(cols >= 2) {
+        fputs(BOX_V, stdout);
+        size_t written = 0;
+        if(inner_width >= 1) {
+            // Color prompt glyph in blue
+            fputs(COLOR_BLUE, stdout);
+            putchar('>');
+            written++;
+        }
+        if(inner_width >= 2) {
+            putchar(' ');
+            written++;
+        }
+        size_t room = inner_width > written ? inner_width - written : 0;
+        if(room > 0 && display_len > room) display_len = room;
+        fwrite(display_ptr, 1, display_len, stdout);
+        written += display_len;
+        for(size_t i = written; i < inner_width; i++) putchar(' ');
+        fputs(BOX_V, stdout);
+    } else {
+        // Color prompt glyph in blue
+        fputs(COLOR_BLUE, stdout);
+        putchar('>');
+        putchar(' ');
+        fwrite(display_ptr, 1, display_len, stdout);
+    }
+    fputs(COLOR_RESET, stdout);
+    // Ensure cursor at end of input
+    size_t col = 2 + prompt_len + display_len;
+    if(col > (size_t)cols) col = cols;
+    printf("\033[%d;%luH", rows, (unsigned long)col);
+    fflush(stdout);
+    pthread_mutex_unlock(&tui_lock);
+}
+
+static bool tui_init(void) {
+    if(!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "Error: --tui requires a TTY\n");
+        return false;
+    }
+    if(tcgetattr(STDIN_FILENO, &tui_orig_termios) != 0) {
+        fprintf(stderr, "Error: Failed to get terminal attributes: %s\n", strerror(errno));
+        return false;
+    }
+    // Switch terminal to raw mode so we can capture keys directly
+    struct termios raw = tui_orig_termios;
+    raw.c_lflag &= ~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if(tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+        fprintf(stderr, "Error: Failed to set terminal to raw mode: %s\n", strerror(errno));
+        return false;
+    }
+    printf("\033[?1049h"); // alternate screen buffer
+    printf("\033[2J\033[H");
+    tui_active = true;
+    tui_redraw();
+    return true;
+}
+
+static void tui_cleanup(void) {
+    if(tui_active) {
+        printf("\033[?1049l"); // leave alternate screen
+        printf("\033[?25h");   // ensure cursor visible
+        fflush(stdout);
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &tui_orig_termios);
+        tui_active = false;
+    }
+    // Free scrollback lines
+    pthread_mutex_lock(&tui_lock);
+    for(size_t i = 0; i < tui_log.count; i++) {
+        free(tui_log.lines[i]);
+    }
+    free(tui_log.lines);
+    tui_log.lines = NULL;
+    tui_log.count = tui_log.cap = 0;
+    pthread_mutex_unlock(&tui_lock);
+}
+
 void* receive_messages_thread(void* arg) {
     // Declare message variable
     message_t msg;
@@ -284,22 +486,44 @@ void* receive_messages_thread(void* arg) {
                 strncpy(output_message, msg.message, sizeof(output_message) - 1);
                 output_message[sizeof(output_message) - 1] = '\0'; // ensure null-termination
             }
-            // Print final formatted message
-            printf("[%s] %s: %s\n", tbuffer, msg.username, output_message);
-            // Flush stdout and break out of conditional 
-            fflush(stdout);
+            char line[2304];
+
+            // Use light-blue bold usernames in TUI, plain in normal mode
+            if(tui_enabled) {
+                snprintf(line, sizeof(line), "[%s] %s%s%s%s%s: %s", tbuffer, COLOR_BOLD, COLOR_LIGHT_BLUE, msg.username, COLOR_RESET, COLOR_RESET, output_message);
+            } else {
+                snprintf(line, sizeof(line), "[%s] %s: %s", tbuffer, msg.username, output_message);
+            }
+            if(tui_enabled) {
+                tui_log_append(line);
+            } else {
+                printf("%s\n", line);
+                fflush(stdout);
+            }
         } 
         // for system types, print the message in gray with username SYSTEM
         else if (msg_type == SYSTEM) {
-            printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
-            // Flush stdout and break out of conditional 
-            fflush(stdout);
+            if(tui_enabled) {
+                char line[1200];
+                snprintf(line, sizeof(line), "%s[SYSTEM] %s%s", COLOR_GRAY, msg.message, COLOR_RESET);
+                tui_log_append(line);
+            } else {
+                printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
+                // Flush stdout and break out of conditional 
+                fflush(stdout);
+            }
         }
         // for disconnect types, print the reason in red with username DISCONNECT and exit
         else if(msg_type == DISCONNECT) {
-            printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
-            // Flush stdout, stop running messages, and break out of conditional
-            fflush(stdout);
+            if(tui_enabled) {
+                char line[1200];
+                snprintf(line, sizeof(line), "%s[DISCONNECT] %s%s", COLOR_RED, msg.message, COLOR_RESET);
+                tui_log_append(line);
+            } else {
+                printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
+                // Flush stdout, stop running messages, and break out of conditional
+                fflush(stdout);
+            }
             settings.running = false; 
             break;
         }
@@ -356,6 +580,7 @@ int main(int argc, char *argv[]) {
     int arg_result = process_args(argc, argv);
     if(arg_result == 1) goto cleanup; // help message printed
     if(arg_result == -1) { retcode = 1; goto cleanup; } // error parsing arguments
+    tui_enabled = settings.tui;
 
     // Get username
     if(get_username() != 0) {
@@ -380,6 +605,13 @@ int main(int argc, char *argv[]) {
         settings.socket_fd = -1;
         retcode = 1;
         goto cleanup;
+    }
+    // initialize TUI if requested
+    if(tui_enabled) {
+        if(!tui_init()) {
+            retcode = 1;
+            goto cleanup;
+        }
     }
 
     // create and send login message
@@ -411,63 +643,147 @@ int main(int argc, char *argv[]) {
 
     // Main loop to read from STDIN and send messages to server
     while(settings.running) {
-        // Read line from STDIN
-        ssize_t nread = getline(&line_buf, &line_buf_size, stdin);
-        // Check for errors or EOF
-        if(nread < 0) {
-            // If error occured, check if its EOF
-            if(feof(stdin)) {
-                // On EOF (which is CTRL + D) send a logut message
+        if(!tui_enabled) {
+            // Read line from STDIN
+            ssize_t nread = getline(&line_buf, &line_buf_size, stdin);
+            // Check for errors or EOF
+            if(nread < 0) {
+                // If error occured, check if its EOF
+                if(feof(stdin)) {
+                    // On EOF (which is CTRL + D) send a logut message
+                    message_t logout_msg = {0};
+                    logout_msg.type = htonl(LOGOUT);
+                    perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
+                }
+                // Stop running and break from loop
+                settings.running = false;
+                break;
+            }
+            // Stop processing if a disconnect or other stop was requested while waiting for input
+            if(!settings.running) {
+                break;
+            }
+
+            // Remove newline and carriage character from input
+            line_buf[strcspn(line_buf, "\r\n")] = '\0';
+            size_t len = strlen(line_buf); // Length of input line
+
+            // Validate length (1-1023 characters)
+            if(len == 0 || len > 1023) {    
+                fprintf(stderr, "Error: Invalid message length\n");
+                continue; // Skip sending this message
+            }
+
+            // Validate printable ASCII characters only
+            bool contains_nonprintable = false;
+            for(size_t i = 0; i < len; i++) {
+                if(!isprint((unsigned char)line_buf[i])) {
+                    contains_nonprintable = true;
+                    break;
+                }
+            }
+            if(contains_nonprintable) {
+                fprintf(stderr, "Error: Message contains non-printable characters\n");
+                continue; 
+            }
+
+            // Create message struct and fill with text and type of message
+            message_t output_msg = {0};
+            output_msg.type = htonl(MESSAGE_SEND);
+            strncpy(output_msg.message, line_buf, sizeof(output_msg.message) - 1);
+            // If the server already asked us to stop, do not send anything further
+            if(!settings.running) {
+                break;
+            }
+            // Send message to server and check for errors
+            if(perform_full_write(settings.socket_fd, &output_msg, sizeof(output_msg)) != sizeof(output_msg)) {
+                fprintf(stderr, "Error: Failed to send message: %s\n", strerror(errno));
+                settings.running = false;
+                retcode = 1;
+                break; 
+            }
+        } else {
+            // Handle keypresses one byte at a time in raw mode
+            char ch = 0;
+            ssize_t r = read(STDIN_FILENO, &ch, 1);
+            if(r <= 0) {
+                settings.running = false;
+                break;
+            }
+            if(ch == 4) { // Ctrl+D
                 message_t logout_msg = {0};
                 logout_msg.type = htonl(LOGOUT);
                 perform_full_write(settings.socket_fd, &logout_msg, sizeof(logout_msg));
-            }
-            // Stop running and break from loop
-            settings.running = false;
-            break;
-        }
-        // Stop processing if a disconnect or other stop was requested while waiting for input
-        if(!settings.running) {
-            break;
-        }
-
-        // Remove newline and carriage character from input
-        line_buf[strcspn(line_buf, "\r\n")] = '\0';
-        size_t len = strlen(line_buf); // Length of input line
-
-        // Validate length (1-1023 characters)
-        if(len == 0 || len > 1023) {    
-            fprintf(stderr, "Error: Invalid message length\n");
-            continue; // Skip sending this message
-        }
-
-        // Validate printable ASCII characters only
-        bool contains_nonprintable = false;
-        for(int i = 0; i < len; i++) {
-            if(!isprint((unsigned char)line_buf[i])) {
-                contains_nonprintable = true;
+                settings.running = false;
                 break;
             }
-        }
-        if(contains_nonprintable) {
-            fprintf(stderr, "Error: Message contains non-printable characters\n");
-            continue; 
-        }
-
-        // Create message struct and fill with text and type of message
-        message_t output_msg = {0};
-        output_msg.type = htonl(MESSAGE_SEND);
-        strncpy(output_msg.message, line_buf, sizeof(output_msg.message) - 1);
-        // If the server already asked us to stop, do not send anything further
-        if(!settings.running) {
-            break;
-        }
-        // Send message to server and check for errors
-        if(perform_full_write(settings.socket_fd, &output_msg, sizeof(output_msg)) != sizeof(output_msg)) {
-            fprintf(stderr, "Error: Failed to send message: %s\n", strerror(errno));
-            settings.running = false;
-            retcode = 1;
-            break; 
+            if(ch == '\r' || ch == '\n') {
+                tui_input[tui_input_len] = '\0';
+                size_t len = tui_input_len;
+                if(len == 0 || len > 1023) {
+                    fprintf(stderr, "Error: Invalid message length\n");
+                    tui_input_len = 0;
+                    tui_input[0] = '\0';
+                    tui_redraw();
+                    continue;
+                }
+                bool contains_nonprintable = false;
+                for(size_t i = 0; i < len; i++) {
+                    if(!isprint((unsigned char)tui_input[i])) {
+                        contains_nonprintable = true;
+                        break;
+                    }
+                }
+                if(contains_nonprintable) {
+                    fprintf(stderr, "Error: Message contains non-printable characters\n");
+                    tui_input_len = 0;
+                    tui_input[0] = '\0';
+                    tui_redraw();
+                    continue;
+                }
+                message_t output_msg = {0};
+                output_msg.type = htonl(MESSAGE_SEND);
+                strncpy(output_msg.message, tui_input, sizeof(output_msg.message) - 1);
+                if(!settings.running) break;
+                if(perform_full_write(settings.socket_fd, &output_msg, sizeof(output_msg)) != sizeof(output_msg)) {
+                    fprintf(stderr, "Error: Failed to send message: %s\n", strerror(errno));
+                    settings.running = false;
+                    retcode = 1;
+                    break;
+                }
+                tui_input_len = 0;
+                tui_input[0] = '\0';
+                tui_scroll_offset = 0;
+                tui_redraw();
+                continue;
+            }
+            if(ch == 27) { // Escape sequence
+                char seq[2] = {0};
+                if(read(STDIN_FILENO, seq, 2) == 2 && seq[0] == '[') {
+                    if(seq[1] == 'A') { // up
+                        tui_scroll_offset++;
+                    } else if(seq[1] == 'B') { // down
+                        if(tui_scroll_offset > 0) tui_scroll_offset--;
+                    }
+                    tui_redraw();
+                    continue;
+                }
+            }
+            if(ch == 127 || ch == 8) { // backspace
+                if(tui_input_len > 0) {
+                    tui_input_len--;
+                    tui_input[tui_input_len] = '\0';
+                }
+                tui_redraw();
+                continue;
+            }
+            if(isprint((unsigned char)ch)) {
+                if(tui_input_len < sizeof(tui_input) - 1) {
+                    tui_input[tui_input_len++] = ch;
+                    tui_input[tui_input_len] = '\0';
+                }
+                tui_redraw();
+            }
         }
     }
     // Check for stop_flag to indicate sudden stop (outside of signal handler to make async-signal safe)
@@ -490,6 +806,9 @@ cleanup:
     }
     if(recv_started) {
         pthread_join(recv_thread, NULL);
+    }
+    if(tui_enabled) {
+        tui_cleanup();
     }
     return retcode;
 }
